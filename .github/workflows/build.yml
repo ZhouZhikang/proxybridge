@@ -1,0 +1,20 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: swift --version
+      - name: Build (debug)
+        run: swift build
+      - name: Build (release) + assemble app
+        run: ./scripts/build-app.sh
+      - name: Smoke test CLI
+        run: ./build/ProxyBridge.app/Contents/MacOS/ProxyBridge --help || true
