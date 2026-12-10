@@ -41,7 +41,7 @@ enum Config {
 
     /// 通过 adb 推送代理设置的目标设备（空 = 不启用该功能）
     static var deviceAddress: String { d.string(forKey: "deviceAddress") ?? "" }
-    static var pushEnabled: Bool { d.object(forKey: "pushEnabled") as? Bool ?? false }
+    static var deviceEnabled: Bool { !deviceAddress.isEmpty }
 }
 
 /// 判断某个本地端口是不是 HTTP 代理：发一条绝对 URI 的 GET，能收到 "HTTP/" 开头就算。

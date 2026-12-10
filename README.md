@@ -2,6 +2,8 @@
 
 **Share your Mac's local HTTP proxy with every device on your LAN — without exposing the proxy itself.**
 
+[English](README.md) · [中文](README.zh-CN.md)
+
 [![build](https://github.com/ZhouZhikang/proxybridge/actions/workflows/build.yml/badge.svg)](https://github.com/ZhouZhikang/proxybridge/actions/workflows/build.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
