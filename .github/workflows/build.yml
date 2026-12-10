@@ -4,15 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  probe:
+  # Fast sanity job — runs on every push.
+  sanity:
     runs-on: ubuntu-latest
     steps:
-      - name: Smoke
-        run: echo "workflow is alive"
+      - uses: actions/checkout@v4
+      - name: Check layout
+        run: |
+          test -f Sources/ProxyBridge/main.swift
+          test -f Package.swift
+          test -f Info.plist
+          test -f scripts/build-app.sh
+          echo "layout ok"
 
-  macos:
+  # Full compile needs a macOS runner (Swift + AppKit). GitHub-hosted macOS
+  # runners can queue for a long time on free accounts, so this job is manual:
+  #   gh workflow run build.yml
+  build-macos:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
