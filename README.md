@@ -2,6 +2,9 @@
 
 **Share your Mac's local HTTP proxy with every device on your LAN — without exposing the proxy itself.**
 
+[![build](https://github.com/ZhouZhikang/proxybridge/actions/workflows/build.yml/badge.svg)](https://github.com/ZhouZhikang/proxybridge/actions/workflows/build.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Menubar app · macOS 12+ · ~1,200 lines of Swift · no dependencies, no daemon, no root.
 
 ---
@@ -44,8 +47,12 @@ It is a **transparent TCP forwarder with a menu bar UI**: it accepts connections
 
 ## Build & install
 
+**Option A — prebuilt:** grab `ProxyBridge-1.0.0.zip` from [Releases](https://github.com/ZhouZhikang/proxybridge/releases), unzip, move to `/Applications`, then right-click → Open the first time (the app is ad-hoc signed).
+
+**Option B — from source:**
+
 ```bash
-git clone https://github.com/<you>/proxybridge.git
+git clone https://github.com/ZhouZhikang/proxybridge.git
 cd proxybridge
 
 ./scripts/build-app.sh              # -> build/ProxyBridge.app
