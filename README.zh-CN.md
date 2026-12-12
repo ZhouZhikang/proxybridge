@@ -36,6 +36,7 @@ ProxyBridge 卡在中间：
 - **真体检，不是只探端口** —— 经中继发一个真实 HTTP 请求出去，只有流量真能到外网时菜单栏图标才是绿色。
 - **可选的设备自动配置（adb）** —— 填上 Android 设备的 IP，ProxyBridge 就能通过 adb 写 `http_proxy`：启动时写入、Mac 的局域网 IP 变化后重写、退出时清除（让设备回到直连）。
 - **自愈** —— Android 会在重启或切换网络时悄悄清掉全局代理。后台看护会重新读取设备状态，发现代理缺失或地址过期就补写。两级节奏：30 秒一次廉价回读，10 分钟一次完整连通性体检。
+- **域名直连分流** —— 命中名单的站点（默认 B站系：`bilibili.com` / `hdslb.com` / `bilivideo.com` / `biliapi.net` 等）不走上游，直接由本机连出去。国内站点经代理往往更慢、更容易超时，这样 YouTube 走隧道、B站 走直连，两边都干净。
 - **实时统计** —— 菜单里直接看到进行中 / 累计连接数与已转发流量。
 - **登录自启 & 防睡眠** —— 可选的登录启动，以及阻止 Mac 空闲睡眠的 IOKit 断言。
 - **命令行模式** —— 所有动作都能脚本化（`--health`、`--detect`、`--device-proxy-on`……），方便放进 cron 或快捷指令。
@@ -103,6 +104,8 @@ defaults write com.proxybridge.app deviceAddress -string "192.168.1.50:5555"
 | `listenPort` | `18080` | 对局域网暴露的端口 |
 | `upstreamHost` | `127.0.0.1` | 上游代理主机 |
 | `upstreamPort` | `15236` | 上游代理端口 |
+| `bypassEnabled` | `true` | 是否启用域名直连分流 |
+| `bypassHosts` | `bilibili.com,hdslb.com,bilivideo.com,biliapi.net,biliapi.com,aisee.tv` | 直连分流的域名后缀，逗号分隔（子域自动命中） |
 | `deviceAddress` | *（空）* | 用于 adb 自动配置的 Android 设备 `ip:5555`；留空 = 关闭该功能 |
 | `deviceProxyDesired` | `false` | 是否持续让设备走代理 |
 | `autoSyncDevice` | `true` | Mac 换 IP 时自动重推 |
@@ -116,6 +119,7 @@ defaults write com.proxybridge.app deviceAddress -string "192.168.1.50:5555"
 defaults write com.proxybridge.app upstreamPort -int 7890
 defaults write com.proxybridge.app deviceAddress -string "192.168.1.50:5555"
 defaults write com.proxybridge.app guardFastSeconds -int 60
+defaults write com.proxybridge.app bypassHosts -string "bilibili.com,hdslb.com,qq.com,taobao.com"
 ```
 
 ## 命令行
@@ -136,6 +140,23 @@ ProxyBridge --device-proxy-off       # 清除设备代理
 - **为什么不用 Network.framework** —— `NWListener` 在一个确认空闲的端口上返回 `POSIXError 48 (Address already in use)`，换别的端口又报 `POSIXError 22 (Invalid argument)`。BSD socket 的行为可预测得多。
 - **界面** —— AppKit `NSStatusItem` + `LSUIElement`（只有菜单栏，没有 Dock 图标），全代码构建，没有 nib。
 - **不做任何特权操作** —— 除了 `~/Library` 下的日志和登录项，不往系统里装东西，从不以 root 运行。
+
+## 域名直连分流是怎么判断的
+
+代理协议里的 HTTPS 请求长这样：
+
+```
+CONNECT i0.hdslb.com:443 HTTP/1.1
+Host: i0.hdslb.com
+```
+
+目标域名是**明文**，所以在转发前读一眼首包就能判断。命中 `bypassHosts` 的：
+
+1. 本机直接 `connect()` 到 `i0.hdslb.com:443`（本机 DNS + 本机出口）；
+2. 回给客户端 `HTTP/1.1 200 Connection Established`；
+3. 之后正常双向转发。
+
+没命中的照旧转给上游。只有在 `bypassEnabled` 打开时才做这一步，关闭后首包也会原样转发，行为与普通转发器一致。
 
 ## 排障
 

@@ -5,10 +5,18 @@ import IOKit.pwr_mgt
 let home = FileManager.default.homeDirectoryForCurrentUser
 let logFile = home.appendingPathComponent("Library/Logs/ProxyBridge.log")
 let logQueue = DispatchQueue(label: "proxybridge.log")
+/// 用环境变量覆盖配置，方便脚本/测试启动独立实例
+func envValue(_ key: String) -> String? {
+    ProcessInfo.processInfo.environment[key].flatMap { $0.isEmpty ? nil : $0 }
+}
+
+var logStdout = false
+
 func log(_ msg: String) {
     let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let line = "[\(fmt.string(from: Date()))] \(msg)\n"
     guard let data = line.data(using: .utf8) else { return }
+    if logStdout { FileHandle.standardOutput.write(data) }
     logQueue.async {
         if let h = try? FileHandle(forWritingTo: logFile) {
             h.seekToEndOfFile(); h.write(data); try? h.close()
@@ -29,11 +37,17 @@ enum Config {
     }
 
     /// 对外监听端口：设备/手机代理里填 <Mac 局域网 IP>:listenPort
-    static var listenPort: UInt16 { port("listenPort", 18080) }
+    static var listenPort: UInt16 {
+        if let v = envValue("PROXYBRIDGE_LISTEN"), let p = UInt16(v) { return p }
+        return port("listenPort", 18080)
+    }
 
     /// 上游 HTTP 代理（通常是本机代理软件的回环端口）
-    static var upstreamHost: String { d.string(forKey: "upstreamHost") ?? "127.0.0.1" }
-    static var upstreamPort: UInt16 { port("upstreamPort", 15236) }
+    static var upstreamHost: String { envValue("PROXYBRIDGE_UPSTREAM_HOST") ?? d.string(forKey: "upstreamHost") ?? "127.0.0.1" }
+    static var upstreamPort: UInt16 {
+        if let v = envValue("PROXYBRIDGE_UPSTREAM_PORT"), let p = UInt16(v) { return p }
+        return port("upstreamPort", 15236)
+    }
     static var upstream: String { "\(upstreamHost):\(upstreamPort)" }
 
     /// 自动探测时依次尝试的常见 HTTP 代理端口
@@ -42,6 +56,20 @@ enum Config {
     /// 通过 adb 推送代理设置的目标设备（空 = 不启用该功能）
     static var deviceAddress: String { d.string(forKey: "deviceAddress") ?? "" }
     static var deviceEnabled: Bool { !deviceAddress.isEmpty }
+
+    /// 域名直连分流：这些域名的 CONNECT 请求不再交给上游，直接本机直连。
+    /// 用途：国内站点（B站等）走代理反而慢/超时，而它们的国内直连本来就通。
+    static var bypassEnabled: Bool {
+        d.object(forKey: "bypassEnabled") == nil ? true : d.bool(forKey: "bypassEnabled")
+    }
+    static var bypassHosts: [String] {
+        if let raw = d.string(forKey: "bypassHosts") {
+            return raw.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        return ["bilibili.com", "hdslb.com", "bilivideo.com", "biliapi.net", "biliapi.com", "aisee.tv"]
+    }
 }
 
 /// 判断某个本地端口是不是 HTTP 代理：发一条绝对 URI 的 GET，能收到 "HTTP/" 开头就算。
@@ -214,6 +242,108 @@ func tcpConnect(_ host: String, _ port: UInt16, timeout: Double) -> Int32? {
     return fd
 }
 
+// MARK: - 域名直连分流（CONNECT 目标直连）
+/// 把域名解析成 IPv4 字面量
+func resolveIPv4(_ host: String) -> String? {
+    // 已经是 IPv4 字面量就直接用
+    if inet_addr(host) != INADDR_NONE { return host }
+    var hints = addrinfo(ai_flags: 0, ai_family: AF_INET, ai_socktype: SOCK_STREAM,
+                         ai_protocol: 0, ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, nil, &hints, &res) == 0, let list = res else { return nil }
+    defer { freeaddrinfo(list) }
+    var p: UnsafeMutablePointer<addrinfo>? = list
+    while let cur = p {
+        if let sa = cur.pointee.ai_addr {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            var addr = sin.sin_addr
+            if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                return String(cString: buf)
+            }
+        }
+        p = cur.pointee.ai_next
+    }
+    return nil
+}
+
+func tcpConnectHost(_ host: String, _ port: UInt16, timeout: Double) -> Int32? {
+    guard let ip = resolveIPv4(host) else { return nil }
+    return tcpConnect(ip, port, timeout: timeout)
+}
+
+/// 读出客户端首包（读到 HTTP 头结束 \r\n\r\n 为止，最多等 timeout 秒）
+func readRequestHead(_ fd: Int32, limit: Int = 16384, timeout: Double = 0.6) -> [UInt8] {
+    var tv = timeval(tv_sec: 0, tv_usec: suseconds_t(timeout * 1_000_000))
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    defer {
+        var zero = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
+    }
+    let sig: [UInt8] = [13, 10, 13, 10]
+    var out: [UInt8] = []
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while out.count < limit {
+        let n = recv(fd, &buf, buf.count, 0)
+        if n > 0 {
+            out.append(contentsOf: buf[0..<n])
+            if out.count >= 4 {
+                for i in stride(from: out.count - 4, through: 0, by: -1) where Array(out[i..<(i + 4)]) == sig {
+                    return out
+                }
+            }
+            continue
+        }
+        break
+    }
+    return out
+}
+
+/// 找到头结束位置（含 \r\n\r\n），找不到就返回整体长度
+func headerEndIndex(_ buf: [UInt8]) -> Int {
+    let sig: [UInt8] = [13, 10, 13, 10]
+    guard buf.count >= 4 else { return buf.count }
+    for i in 0...(buf.count - 4) where Array(buf[i..<(i + 4)]) == sig {
+        return i + 4
+    }
+    return buf.count
+}
+
+/// 解析 CONNECT 目标：`CONNECT host:port HTTP/1.1`
+func parseConnectTarget(_ head: [UInt8]) -> (host: String, port: UInt16)? {
+    guard !head.isEmpty else { return nil }
+    let text = String(decoding: head, as: UTF8.self)
+    guard let firstLine = text.components(separatedBy: "\r\n").first else { return nil }
+    let parts = firstLine.split(separator: " ")
+    guard parts.count >= 2, parts[0].uppercased() == "CONNECT" else { return nil }
+    let comps = String(parts[1]).split(separator: ":")
+    guard let h = comps.first, !h.isEmpty else { return nil }
+    let port = comps.count > 1 ? (UInt16(comps[1]) ?? 443) : 443
+    return (String(h), port)
+}
+
+func hostMatchesBypass(_ host: String) -> Bool {
+    guard Config.bypassEnabled else { return false }
+    let h = host.lowercased()
+    for suffix in Config.bypassHosts {
+        let s = suffix.lowercased()
+        if h == s || h.hasSuffix("." + s) { return true }
+    }
+    return false
+}
+
+@discardableResult
+func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+    var off = 0
+    while off < bytes.count {
+        let w = bytes.withUnsafeBytes { send(fd, $0.baseAddress!.advanced(by: off), bytes.count - off, 0) }
+        if w > 0 { off += w; continue }
+        if w < 0 && errno == EINTR { continue }
+        return false
+    }
+    return true
+}
+
 final class RelayServer {
     enum State { case starting, ready, failed(String), stopped }
 
@@ -358,21 +488,40 @@ final class RelayServer {
     }
 
     private func handle(client: Int32) {
+        // 先看首包：CONNECT 目标命中分流名单就本机直连，不再交给上游
+        let head = readRequestHead(client)
+        if let target = parseConnectTarget(head), hostMatchesBypass(target.host),
+           let direct = tcpConnectHost(target.host, target.port, timeout: 5) {
+            log("直连分流: \(target.host):\(target.port)")
+            _ = writeAll(client, Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+            let end = headerEndIndex(head)
+            if end < head.count { _ = writeAll(direct, Array(head[end...])) }
+            startPumps(client: client, upstream: direct)
+            return
+        }
+
         guard let up = tcpConnect(Config.upstreamHost, upstreamPort, timeout: 5) else {
             log("上游连接失败: \(Config.upstream) errno=\(errno)")
             close(client)
             return
         }
+        if !head.isEmpty && !writeAll(up, head) {
+            log("首包转发失败: client=\(client)")
+        }
         log("新连接: client=\(client) upstream=\(up)")
-        let conn = Conn(client: client, upstream: up)
+        startPumps(client: client, upstream: up)
+    }
+
+    private func startPumps(client: Int32, upstream: Int32) {
+        let conn = Conn(client: client, upstream: upstream)
         lock.lock(); conns[ObjectIdentifier(conn)] = conn; lock.unlock()
         didOpen()
 
         DispatchQueue.global().async { [weak self] in
-            self?.pump(from: client, to: up, conn: conn)
+            self?.pump(from: client, to: upstream, conn: conn)
         }
         DispatchQueue.global().async { [weak self] in
-            self?.pump(from: up, to: client, conn: conn)
+            self?.pump(from: upstream, to: client, conn: conn)
         }
     }
 
@@ -674,6 +823,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(guardItem)
         menuItems["guard"] = guardItem
 
+        let bypass = NSMenuItem(title: "域名直连分流（B站等免走代理）", action: #selector(toggleBypass), keyEquivalent: "")
+        bypass.target = self
+        menu.addItem(bypass)
+        menuItems["bypass"] = bypass
+
         addDisabled("stats", "")
 
         let restart = NSMenuItem(title: "重启中继", action: #selector(restartRelay), keyEquivalent: "r")
@@ -749,6 +903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menuItems["off"]?.isEnabled = proxyOnDevice
         menuItems["guard"]?.state = autoGuard ? .on : .off
+        menuItems["bypass"]?.state = Config.bypassEnabled ? .on : .off
         menuItems["login"]?.state = autoStart ? .on : .off
         menuItems["sleep"]?.state = keepAwake ? .on : .off
         menuItems["sync"]?.title = "IP 变化时自动同步设备（\(Config.deviceAddress)）"
@@ -952,6 +1107,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func toggleBypass() {
+        let v = !Config.bypassEnabled
+        Config.d.set(v, forKey: "bypassEnabled")
+        log("域名直连分流：\(v ? "开启" : "关闭")（\(Config.bypassHosts.joined(separator: ", "))）")
+        updateMenuItems()
+    }
+
     @objc private func toggleAutoGuard() {
         autoGuard = !autoGuard
         log(autoGuard ? "已开启自动看护" : "已关闭自动看护")
@@ -1129,6 +1291,15 @@ if let cmd = cliArgs.first, cmd.hasPrefix("--") {
         let ok = probeHTTPProxy(host: Config.upstreamHost, port: Config.upstreamPort)
         print("upstream=\(Config.upstream) listen=0.0.0.0:\(Config.listenPort) http_proxy=\(ok ? "yes" : "no")")
         exit(ok ? 0 : 1)
+
+    case "--serve":
+        logStdout = true
+        let relay = RelayServer()
+        relay.onState = { st in log("中继状态: \(st)") }
+        relay.start()
+        log("监听 0.0.0.0:\(Config.listenPort) → 上游 \(Config.upstream)"
+            + "；直连分流：\(Config.bypassEnabled ? Config.bypassHosts.joined(separator: ",") : "关闭")")
+        RunLoop.main.run()
 
     case "--detect":
         if let p = detectUpstreamPort() {

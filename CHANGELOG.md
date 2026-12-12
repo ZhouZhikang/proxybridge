@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0
+
+- **Per-domain direct bypass**: `CONNECT` targets matching `bypassHosts` are dialed directly
+  instead of being handed to the upstream proxy. Fixes Chinese sites (Bilibili, …) that load
+  poorly or time out through an overseas tunnel while keeping everything else on the tunnel.
+  Toggle from the menu (`域名直连分流`); list is configurable.
+- `--serve` CLI mode: run the relay headless in the foreground (handy for containers/tests).
+- `PROXYBRIDGE_LISTEN` / `PROXYBRIDGE_UPSTREAM_HOST` / `PROXYBRIDGE_UPSTREAM_PORT` env overrides.
+
 ## 1.0.0
 
 First public release.

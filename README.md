@@ -36,6 +36,7 @@ It is a **transparent TCP forwarder with a menu bar UI**: it accepts connections
 - **Health checks, not just port checks** — a real HTTP request is sent *through the relay*; the menubar icon is green only when traffic genuinely reaches the internet.
 - **Optional device auto-config (adb)** — if you point it at an Android device's IP, ProxyBridge can write `http_proxy` / `global_http_proxy` over adb: apply on start, re-apply when the Mac's LAN IP changes, and clear it on quit so the device falls back to a direct connection.
 - **Self-healing** — Android quietly wipes the global proxy on reboot or network switch. A background guard re-reads the device, notices a missing or stale value, and rewrites it. Two intervals: a cheap 30 s re-read and a 10 min full connectivity probe.
+- **Per-domain direct bypass** — hostnames on a list (Bilibili family by default: `bilibili.com`, `hdslb.com`, `bilivideo.com`, `biliapi.net`…) skip the upstream and connect directly from this Mac. Chinese sites are usually slower and flakier through an overseas tunnel; this keeps YouTube on the tunnel and Bilibili on the direct path.
 - **Live stats** — active / total connections and bytes forwarded, right in the menu.
 - **Login item & sleep control** — optional start-at-login and an IOKit assertion to keep the Mac awake while relaying.
 - **CLI mode** — every action is scriptable (`--health`, `--detect`, `--device-proxy-on`, …) for cron jobs or shortcuts.
