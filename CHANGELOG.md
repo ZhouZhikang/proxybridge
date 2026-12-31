@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+- **adb self-healing**: when the adb server goes stale (`no route to host` / `offline`),
+  `ensureADBConnection()` now transparently runs `kill-server` → `start-server` → `connect`
+  and retries the operation once. The device guard recovers on its own after a TV sleep or a
+  Mac IP change without manual intervention.
+- `readDeviceProxy()` no longer mistakes adb error text for a proxy value; only `host:port`,
+  `:0` and `null` are accepted.
+
 ## 1.1.0
 
 - **Per-domain direct bypass**: `CONNECT` targets matching `bypassHosts` are dialed directly

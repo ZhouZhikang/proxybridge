@@ -119,6 +119,41 @@ func deviceAddressString() -> String {
     Config.deviceAddress
 }
 
+/// 看起来像一个合法的代理值（``host:port`` / ``:0`` / ``null``），用来把 adb 的报错文本挡在外面
+func looksLikeProxyValue(_ s: String) -> Bool {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t == ":0" || t == "null" { return true }
+    let parts = t.split(separator: ":")
+    guard parts.count == 2, let port = Int(parts[1]), port > 0, port <= 65535 else { return false }
+    let host = parts[0]
+    guard !host.isEmpty, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
+    return !t.lowercased().contains("adb")
+}
+
+/// 确保 adb 可用、设备处于 device 状态。adb server 久置会僵（报 no route to host / offline），
+/// 此时自动 `kill-server` + `start-server` + 重新 `connect`。
+func ensureADBConnection(allowRestart: Bool = true) -> String? {
+    guard !Config.deviceAddress.isEmpty else { return nil }
+    guard let adb = adbPath() else { return nil }
+    let addr = deviceAddressString()
+    func state() -> String {
+        let (_, out) = runProcess(adb, ["-s", addr, "get-state"])
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if state() == "device" { return adb }
+    _ = runProcess(adb, ["connect", addr])
+    if state() == "device" { return adb }
+    guard allowRestart else { return nil }
+    _ = runProcess(adb, ["kill-server"])
+    _ = runProcess(adb, ["start-server"])
+    _ = runProcess(adb, ["connect", addr])
+    if state() == "device" {
+        log("adb 连接已重建：\(addr)")
+        return adb
+    }
+    return nil
+}
+
 /// 经自己的中继端口做一次真实 HTTP 探测：通了才算健康（只看端口活着不够）
 func probeRelayHealth(timeout: String = "4") -> Bool {
     let (code, out) = runProcess("/usr/bin/curl", [
@@ -139,38 +174,42 @@ func probeRelayHealth(timeout: String = "4") -> Bool {
 
 func readDeviceProxy() -> String {
     guard !Config.deviceAddress.isEmpty else { return "no-device" }
-    guard let adb = adbPath() else { return "no-adb" }
+    guard let adb = ensureADBConnection() else { return "no-adb" }
     func read() -> String {
         let (_, out) = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "get", "global", "http_proxy"])
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     var v = read()
-    if v.isEmpty {
-        // adb server 久置会僵（报 no route to host），先 connect 再读一次
+    if !looksLikeProxyValue(v) {
         _ = runProcess(adb, ["connect", deviceAddressString()])
         v = read()
     }
-    return v.isEmpty ? "null" : v
+    return looksLikeProxyValue(v) ? v : "null"
 }
 
 /// 设备当前是否真的挂着代理（读到 adb 异常/空/``:0`` 都算没开）
 func isProxyOn(_ v: String) -> Bool {
-    !(v == ":0" || v == "null" || v == "no-adb" || v == "no-device" || v.isEmpty)
+    looksLikeProxyValue(v) && v != ":0" && v != "null"
 }
 
 /// value 为空表示关闭代理
 @discardableResult
 func writeDeviceProxy(_ value: String) -> Bool {
     guard !Config.deviceAddress.isEmpty else { return false }
-    guard let adb = adbPath() else { return false }
-    _ = runProcess(adb, ["connect", deviceAddressString()])
+    guard let adb = ensureADBConnection() else { return false }
     if value.isEmpty {
         let (c, _) = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "put", "global", "http_proxy", ":0"])
         _ = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "delete", "global", "http_proxy_host"])
         _ = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "delete", "global", "http_proxy_port"])
         return c == 0
     }
-    let (c, _) = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "put", "global", "http_proxy", value])
+    var (c, _) = runProcess(adb, ["-s", deviceAddressString(), "shell", "settings", "put", "global", "http_proxy", value])
+    if c != 0 {
+        // 命令失败通常意味着 adb 链路已断：重建一次再重试
+        if let adb2 = ensureADBConnection() {
+            (c, _) = runProcess(adb2, ["-s", deviceAddressString(), "shell", "settings", "put", "global", "http_proxy", value])
+        }
+    }
     return c == 0
 }
 
